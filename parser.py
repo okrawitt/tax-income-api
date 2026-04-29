@@ -11,10 +11,9 @@ Each transaction is a dict with these keys:
 
 import csv
 import re
-import io
 import uuid
 from datetime import datetime
-from typing import List, Dict, Tuple, Any
+from typing import List, Dict, Tuple
 
 import pdfplumber
 import pandas as pd
@@ -25,10 +24,6 @@ import pandas as pd
 # ---------------------------------------------------------------------------
 
 def parse_file(filepath: str, ext: str) -> Tuple[List[Dict], List[str]]:
-    """
-    Parse a saved file based on its extension.
-    Returns (transactions, warnings).
-    """
     if ext == "csv":
         return parse_csv(filepath)
     elif ext == "pdf":
@@ -42,19 +37,12 @@ def parse_file(filepath: str, ext: str) -> Tuple[List[Dict], List[str]]:
 # ---------------------------------------------------------------------------
 
 def parse_csv(filepath: str) -> Tuple[List[Dict], List[str]]:
-    """
-    Reads a CSV file and maps columns to the standard transaction format.
-    Handles messy/inconsistent headers with fuzzy matching.
-    """
     warnings = []
     transactions = []
 
     try:
-        # Try reading with pandas — handles most CSV quirks
         df = pd.read_csv(filepath, dtype=str)
         df.columns = [c.strip().lower() for c in df.columns]
-
-        # Map common column name variations to standard names
         col_map = _build_column_map(df.columns)
 
         missing = [k for k in ("date", "amount", "description") if col_map.get(k) is None]
@@ -78,10 +66,6 @@ def parse_csv(filepath: str) -> Tuple[List[Dict], List[str]]:
 
 
 def _build_column_map(columns) -> Dict[str, str]:
-    """
-    Match actual CSV column names to our standard field names.
-    This handles banks that use different header names.
-    """
     DATE_ALIASES = ["date", "transaction date", "trans date", "posting date", "value date", "trade date"]
     AMOUNT_ALIASES = ["amount", "debit/credit", "value", "net amount", "payment", "credit", "debit"]
     DESC_ALIASES = ["description", "memo", "details", "narrative", "transaction", "particulars", "reference"]
@@ -92,7 +76,6 @@ def _build_column_map(columns) -> Dict[str, str]:
         for alias in aliases:
             if alias in columns:
                 return alias
-        # Partial match fallback
         for col in columns:
             for alias in aliases:
                 if alias in col:
@@ -109,16 +92,14 @@ def _build_column_map(columns) -> Dict[str, str]:
 
 
 def _row_to_transaction(row, col_map, fallback_account, warnings) -> Dict | None:
-    """Convert a single CSV row to a transaction dict."""
     try:
         amount_raw = row.get(col_map.get("amount", ""), "")
         amount = _parse_amount(amount_raw)
         if amount is None:
-            return None  # Skip rows with no parseable amount
+            return None
 
         date_raw = row.get(col_map.get("date", ""), "")
         date_str = _parse_date(date_raw)
-
         description = str(row.get(col_map.get("description", ""), "")).strip()
         account = str(row.get(col_map.get("account_number", ""), "")).strip()
         currency = str(row.get(col_map.get("currency", ""), "USD")).strip().upper()
@@ -145,19 +126,14 @@ def _row_to_transaction(row, col_map, fallback_account, warnings) -> Dict | None
 # ---------------------------------------------------------------------------
 
 def parse_pdf(filepath: str) -> Tuple[List[Dict], List[str]]:
-    """
-    Extract text from each PDF page and attempt to find transaction rows.
-    PDFs are messy — we do our best with regex-based extraction.
-    """
     warnings = []
     transactions = []
     fallback_account = f"PDF-{uuid.uuid4().hex[:6].upper()}"
 
     try:
         with pdfplumber.open(filepath) as pdf:
-            # First pass: look for account number in any page header
-            detected_account = None
             all_text = ""
+            detected_account = None
 
             for page in pdf.pages:
                 text = page.extract_text() or ""
@@ -166,20 +142,21 @@ def parse_pdf(filepath: str) -> Tuple[List[Dict], List[str]]:
                     detected_account = _extract_account_from_text(text)
 
             account = detected_account or fallback_account
+            currency = _detect_currency(all_text)
 
-            # Try table extraction first (more structured)
-            for page in pdf.pages:
-                tables = page.extract_tables()
-                for table in tables:
-                    txns, twarns = _parse_pdf_table(table, account)
-                    transactions.extend(txns)
-                    warnings.extend(twarns)
+            # Try line-by-line text parsing first (works well for HSBC-style statements)
+            txns, twarns = _parse_pdf_text(all_text, account, currency)
+            transactions.extend(txns)
+            warnings.extend(twarns)
 
-            # If no table rows found, fall back to raw text line parsing
+            # If text parsing found nothing, try table extraction
             if not transactions:
-                txns, twarns = _parse_pdf_text(all_text, account)
-                transactions.extend(txns)
-                warnings.extend(twarns)
+                for page in pdf.pages:
+                    tables = page.extract_tables()
+                    for table in tables:
+                        txns, twarns = _parse_pdf_table(table, account, currency)
+                        transactions.extend(txns)
+                        warnings.extend(twarns)
 
             if not transactions:
                 warnings.append(
@@ -193,12 +170,29 @@ def parse_pdf(filepath: str) -> Tuple[List[Dict], List[str]]:
     return transactions, warnings
 
 
+def _detect_currency(text: str) -> str:
+    """Detect the currency used in the document from symbols or codes."""
+    text_upper = text.upper()
+    if "GBP" in text_upper or "£" in text:
+        return "GBP"
+    if "EUR" in text_upper or "€" in text:
+        return "EUR"
+    if "CHF" in text_upper:
+        return "CHF"
+    if "JPY" in text_upper or "¥" in text:
+        return "JPY"
+    if "CAD" in text_upper:
+        return "CAD"
+    if "AUD" in text_upper:
+        return "AUD"
+    return "USD"
+
+
 def _extract_account_from_text(text: str) -> str | None:
-    """Look for common account number patterns in text."""
     patterns = [
         r"account\s*(?:number|no\.?|#)?\s*[:\-]?\s*([X\*\d]{4,20})",
         r"acct\s*[:\-]?\s*([X\*\d]{4,20})",
-        r"\b(\d{8,18})\b",  # Raw number that looks like an account
+        r"\b(\d{8,18})\b",
     ]
     for pat in patterns:
         match = re.search(pat, text, re.IGNORECASE)
@@ -207,15 +201,83 @@ def _extract_account_from_text(text: str) -> str | None:
     return None
 
 
-def _parse_pdf_table(table: List, account: str) -> Tuple[List[Dict], List[str]]:
-    """Parse a pdfplumber table (list of lists) into transactions."""
+def _parse_pdf_text(text: str, account: str, currency: str = "USD") -> Tuple[List[Dict], List[str]]:
+    """
+    Parse raw PDF text line by line.
+    Handles HSBC-style statements where each line looks like:
+    '23 Jul 2024 CR GROSS INTEREST 107.88 9,478.28'
+    """
+    warnings = []
+    transactions = []
+
+    lines = text.split("\n")
+
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+
+        skip_keywords = ["balance brought forward", "opening balance", "closing balance",
+                        "payments in", "payments out", "date description", "statement period",
+                        "account summary", "sort code", "iban", "bic", "your statement",
+                        "hsbc", "account number", "paid out", "paid in", "balance"]
+        if any(kw in line.lower() for kw in skip_keywords):
+            continue
+
+        # Pattern: date at start, description in middle, two numbers at end
+        # e.g. "23 Jul 2024 CR GROSS INTEREST 107.88 9,478.28"
+        match = re.match(
+            r"^(\d{1,2}\s+\w{3}\s+\d{4})\s+(.+?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$",
+            line
+        )
+        if match:
+            date_str = _parse_date(match.group(1))
+            description = match.group(2).strip()
+            second_num = _parse_amount(match.group(3))
+
+            # Determine sign: outgoing payments are negative
+            paid_out_keywords = ["transfer", "card payment", "shop", "withdrawal", "faster payment"]
+            is_outgoing = any(kw in description.lower() for kw in paid_out_keywords)
+            amount = -second_num if (is_outgoing and second_num is not None) else second_num
+
+            if amount is not None and date_str != "UNKNOWN":
+                transactions.append({
+                    "account_number": account,
+                    "transaction_date": date_str,
+                    "description": description,
+                    "amount": amount,
+                    "currency": currency,
+                })
+            continue
+
+        # Simpler pattern: date + description + one number
+        match2 = re.match(
+            r"^(\d{1,2}\s+\w{3}\s+\d{4})\s+(.+?)\s+([\d,]+\.\d{2})\s*$",
+            line
+        )
+        if match2:
+            date_str = _parse_date(match2.group(1))
+            description = match2.group(2).strip()
+            amount = _parse_amount(match2.group(3))
+            if amount is not None and date_str != "UNKNOWN":
+                transactions.append({
+                    "account_number": account,
+                    "transaction_date": date_str,
+                    "description": description,
+                    "amount": amount,
+                    "currency": currency,
+                })
+
+    return transactions, warnings
+
+
+def _parse_pdf_table(table: List, account: str, currency: str = "USD") -> Tuple[List[Dict], List[str]]:
     warnings = []
     transactions = []
 
     if not table or len(table) < 2:
         return transactions, warnings
 
-    # Use first row as header
     headers = [str(h).strip().lower() if h else "" for h in table[0]]
     col_map = _build_column_map(headers)
 
@@ -225,41 +287,8 @@ def _parse_pdf_table(table: List, account: str) -> Tuple[List[Dict], List[str]]:
         row_dict = {headers[i]: (str(row[i]).strip() if i < len(row) and row[i] else "") for i in range(len(headers))}
         txn = _row_to_transaction(row_dict, col_map, account, warnings)
         if txn:
+            txn["currency"] = currency
             transactions.append(txn)
-
-    return transactions, warnings
-
-
-def _parse_pdf_text(text: str, account: str) -> Tuple[List[Dict], List[str]]:
-    """
-    Fallback: scan raw PDF text line by line for anything that looks like
-    a transaction (date + description + amount on the same line).
-    """
-    warnings = []
-    transactions = []
-
-    # Pattern: date, some text, a number (possibly with sign/currency symbol)
-    line_pattern = re.compile(
-        r"(\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4})"   # date
-        r"\s+(.+?)\s+"                                  # description
-        r"([+\-]?\$?[\d,]+\.?\d*)\s*$"                  # amount
-    )
-
-    for line in text.split("\n"):
-        line = line.strip()
-        m = line_pattern.match(line)
-        if m:
-            date_str = _parse_date(m.group(1))
-            description = m.group(2).strip()
-            amount = _parse_amount(m.group(3))
-            if amount is not None:
-                transactions.append({
-                    "account_number": account,
-                    "transaction_date": date_str,
-                    "description": description,
-                    "amount": amount,
-                    "currency": "USD",
-                })
 
     return transactions, warnings
 
@@ -269,19 +298,12 @@ def _parse_pdf_text(text: str, account: str) -> Tuple[List[Dict], List[str]]:
 # ---------------------------------------------------------------------------
 
 def _parse_amount(raw: str) -> float | None:
-    """
-    Convert a messy amount string to float.
-    Handles: "$1,234.56", "(500.00)", "-200", "1.234,56" (European), etc.
-    """
     if not raw or str(raw).strip().lower() in ("nan", "none", ""):
         return None
     s = str(raw).strip()
-    # Parentheses = negative
     negative = s.startswith("(") and s.endswith(")")
     s = s.replace("(", "").replace(")", "")
-    # Remove currency symbols and spaces
     s = re.sub(r"[£€$£¥\s]", "", s)
-    # Handle European format: 1.234,56 → 1234.56
     if re.match(r"^\d{1,3}(\.\d{3})+(,\d+)?$", s):
         s = s.replace(".", "").replace(",", ".")
     else:
@@ -294,10 +316,6 @@ def _parse_amount(raw: str) -> float | None:
 
 
 def _parse_date(raw: str) -> str:
-    """
-    Try common date formats and return "YYYY-MM-DD".
-    Falls back to "UNKNOWN" if unparseable.
-    """
     if not raw or str(raw).strip().lower() in ("nan", "none", ""):
         return "UNKNOWN"
     raw = str(raw).strip()
@@ -305,7 +323,7 @@ def _parse_date(raw: str) -> str:
         "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%m-%d-%Y",
         "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%m.%d.%Y",
         "%b %d, %Y", "%d %b %Y", "%B %d, %Y", "%d %B %Y",
-        "%m/%d/%y", "%d/%m/%y",
+        "%m/%d/%y", "%d/%m/%y", "%d %b %y",
     ]
     for fmt in formats:
         try:
